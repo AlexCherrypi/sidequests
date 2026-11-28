@@ -1,0 +1,37 @@
+{
+  "name": "sidequests",
+  "version": "0.1.0",
+  "description": "Side quests for Claude: when you drop in something unrelated while Claude works, it parks it as a side quest – your words copied as you wrote them, with a summary and its own notes – and picks it up later. Open, running, done; kept per session (also after --resume) or device-wide for every session. At the end of its work Claude is reminded once of what is still open; an idle session is woken when another session changes one of its side quests. /sidequests opens a pane with the list.",
+  "author": {
+    "name": "AlexCherrypi"
+  },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "stopHint": {
+      "type": "boolean",
+      "title": "Remind Claude at the end of its work",
+      "description": "When Claude has finished, it is stopped once and shown the side quests still open, so it works on them or tells you they are waiting. Again only when something new is open.",
+      "default": true
+    },
+    "wakeIdle": {
+      "type": "string",
+      "title": "Wake an idle session",
+      "description": "When another session changes a side quest this session can see (a device-wide one, or one of this session's own), an idle session gets a message. all = every change, new = only new or reopened ones, off = never.",
+      "default": "all",
+      "options": ["all", "new", "off"]
+    },
+    "bundleSeconds": {
+      "type": "number",
+      "title": "Bundle changes for (seconds)",
+      "description": "Changes within this time after the first one go out as one message.",
+      "default": 30
+    },
+    "language": {
+      "type": "string",
+      "title": "Language",
+      "description": "The language of /sidequests and the toasts. auto = Claude Code's language setting, else the system's (LANG), else English. What Claude reads stays English.",
+      "default": "auto",
+      "options": ["auto", "en", "de"]
+    }
+  }
+}
