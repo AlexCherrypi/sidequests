@@ -1,6 +1,6 @@
 {
   "name": "sidequests",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Side quests for Claude: when you drop in something unrelated while Claude works, it parks it as a side quest – your words copied as you wrote them, with a summary and its own notes – and picks it up later. Open, running, done; kept per session (also after --resume) or device-wide for every session. At the end of its work Claude is reminded once of what is still open; an idle session is woken when another session changes one of its side quests. /sidequests opens a pane with the list.",
   "author": {
     "name": "AlexCherrypi"

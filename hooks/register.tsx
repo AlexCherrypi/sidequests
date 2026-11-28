@@ -31,6 +31,8 @@ const COMMAND = 'sidequests'
 const PANE = 'sidequests'
 
 const TICK_MS = 5_000
+// After the turn ended: how long before the reminder goes out as a prompt of its own.
+const REMIND_DELAY_MS = 1_000
 // The user's prompts kept for `inputs`: the newest PROMPTS_KEPT, at most PROMPTS_CHARS together.
 const PROMPTS_KEPT = 20
 const PROMPTS_CHARS = 200_000
@@ -63,6 +65,16 @@ let ticking = false
 let paneOpen = false
 let prompts: { session: string; list: KeptPrompt[] } | null = null
 let shownCache: { session: string; seen: Record<string, number> } | null = null
+// Nobody watches this session (`claude --bg`, `claude -p`, the SDK): it is never woken and
+// reminded only of its own side quests.
+let unattended = false
+let interactive = true
+// The engine raised classic.Stop / prompt.compose to this plugin. Where an organization's
+// security default is seated, it passes both by the plugins a person installs: the reminder
+// then comes as a prompt after the turn, the briefing as context on the first prompt.
+let stopHeard = false
+let composeHeard = false
+let briefedSession = ''
 
 // What the scans saw: file -> its time and content (null: not readable).
 const known = new Map<string, { mtimeMs: number; q: Sidequest | null }>()
@@ -284,7 +296,7 @@ function byId(a: Sidequest, b: Sidequest): number {
 }
 
 function noteForeign(sid: string, changes: Change[], now: number): void {
-  if (busy || wakeMode === 'off') return
+  if (busy || wakeMode === 'off' || unattended) return
   for (const c of changes) {
     if (c.q.updatedBy === sid || c.q.movedTo) continue
     if (wakeMode === 'new' && !(c.q.status === 'open' && c.before?.status !== 'open')) continue
@@ -462,8 +474,10 @@ function full(q: Sidequest, sid: string, now: number): string {
 }
 
 // Open for this session: open ones (its own and the device-wide ones) and those running here.
+// A session nobody watches counts only its own and those it runs.
 function openFor(v: Visible): Sidequest[] {
-  return [...v.session, ...v.device].filter(q => q.status === 'open' || (q.status === 'running' && q.claimedBy === v.sid))
+  const mine = (q: Sidequest) => q.status === 'running' && q.claimedBy === v.sid
+  return [...v.session.filter(q => q.status === 'open' || mine(q)), ...v.device.filter(q => (!unattended && q.status === 'open') || mine(q))]
 }
 
 const BRIEFING = [
@@ -475,9 +489,10 @@ const BRIEFING = [
   '- When you have finished, the plugin reminds you once of open side quests: work on those that make sense now, else tell the user they are waiting.',
 ].join('\n')
 
-function reminderText(open: Sidequest[], sid: string, now: number): string {
+function reminderText(open: Sidequest[], sid: string, now: number, afterTurn = false): string {
+  const n = `${open.length} side quest${open.length === 1 ? '' : 's'}`
   return [
-    `[sidequests] Before you finish: ${open.length} side quest${open.length === 1 ? '' : 's'} still open:`,
+    afterTurn ? `[sidequests] You have finished your turn, and ${n} ${open.length === 1 ? 'is' : 'are'} still open:` : `[sidequests] Before you finish: ${n} still open:`,
     ...open.map(q => line(q, sid, now)),
     '',
     `Work on those that make sense now (${T_SHOW} has everything; set one running with ${T_UPDATE} before you start, and done with a short addNote when finished). Device-wide ones are for any session: take one only if it fits here. Otherwise end your turn and tell the user in one line which side quests are waiting. This reminder comes once; again only when something new is open.`,
@@ -502,14 +517,24 @@ async function markShown($: EngineInterface, sid: string, open: Sidequest[]): Pr
 
 // The reminder, when something is open that it did not show yet (or another session changed
 // since); null otherwise. What it shows counts as shown.
-async function reminder($: EngineInterface): Promise<string | null> {
+async function reminder($: EngineInterface, afterTurn = false): Promise<string | null> {
   const v = await visible($)
   const open = openFor(v)
   const seen = await keptShown($, v.sid)
   const fresh = open.filter(q => !(q.id in seen) || (seen[q.id] !== q.updatedAt && q.updatedBy !== v.sid))
   await markShown($, v.sid, open)
   if (fresh.length === 0) return null
-  return reminderText(open, v.sid, await $.clock.now())
+  return reminderText(open, v.sid, await $.clock.now(), afterTurn)
+}
+
+// The reminder as a prompt of its own, once the turn has ended (classic.Stop was passed by).
+async function remindAfterTurn($: EngineInterface): Promise<void> {
+  if (busy) return
+  const text = await reminder($, true)
+  if (!text || busy) return
+  busy = true // until turn.start / turn.complete take over
+  const r = await safe(() => $.prompt.submit({ text }))
+  if (!r || r.drop !== undefined) busy = false
 }
 
 // ---------------------------------------------------------------- Waking an idle session
@@ -713,6 +738,11 @@ export const register: Register = (on, options) => {
   pending.clear()
   pendingSince = null
   userLang = 'en'
+  unattended = false
+  interactive = true
+  stopHeard = false
+  composeHeard = false
+  briefedSession = ''
   stopHint = options.stopHint !== false
   const mode = String(options.wakeIdle ?? 'all').trim().toLowerCase()
   wakeMode = mode === 'off' || mode === 'new' ? mode : 'all'
@@ -801,6 +831,10 @@ export const register: Register = (on, options) => {
     })
     await $.command.register({ name: COMMAND, description: 'Side quests: the pane (list, open one, set its status); list; show <id>' })
     userLang = await resolveLang($)
+    interactive = e.isInteractive !== false
+    const attended = await safe(() => $.env.get('CLAUDE_CODE_SESSION_ATTENDED'))
+    const entry = (await safe(() => $.env.get('CLAUDE_CODE_ENTRYPOINT'))) ?? ''
+    unattended = !interactive || attended === '0' || entry.startsWith('sdk-')
     // The first scan only learns what is there: nothing that was there wakes anyone.
     await safe(() => visible($))
     pending.clear()
@@ -811,6 +845,7 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.compose', async ($, e, next) => {
+    composeHeard = true
     const r = await next(e)
     return { sections: [...r.sections, { id: 'sidequests:info', text: BRIEFING, scope: 'session' as const }] }
   }).catch(($, e, next) => next(e))
@@ -818,13 +853,19 @@ export const register: Register = (on, options) => {
   // The user's own prompts, for `inputs`: typed (also while a turn runs) or from Remote Control.
   on('prompt.submit', async ($, e, next) => {
     const kind = e.origin?.kind
-    if ((kind === 'composer' || kind === 'bridge' || kind === 'sdk') && !e.command && !e.isMeta && e.text.trim()) await safe(() => remember($, e.text))
-    return next(e)
+    if (!((kind === 'composer' || kind === 'bridge' || kind === 'sdk') && !e.command && !e.isMeta && e.text.trim())) return next(e)
+    await safe(() => remember($, e.text))
+    // No system prompt section reached the model so far: the briefing once, beside this prompt.
+    const sid = await sessionId($)
+    if (composeHeard || briefedSession === sid) return next(e)
+    briefedSession = sid
+    return next({ ...e, context: [...(e.context ?? []), `[sidequests] ${BRIEFING}`] })
   }).catch(($, e, next) => next(e))
 
   on('turn.start', async ($, e, next) => {
     if (!e.agentId) {
       busy = true
+      stopHeard = false
       pending.clear()
       pendingSince = null
     }
@@ -833,12 +874,18 @@ export const register: Register = (on, options) => {
 
   on('turn.complete', async ($, e, next) => {
     const r = await next(e)
-    if (!e.agentId) busy = false
+    if (e.agentId) return r
+    busy = false
+    // The turn ended normally and no classic.Stop reached this plugin: remind after it.
+    if (stopHint && interactive && !stopHeard && !e.isAborted && e.reason === 'answer') {
+      $.clock.after(REMIND_DELAY_MS, () => void safe(() => remindAfterTurn($)))
+    }
     return r
   })
 
   // Finished: stopped once with what is still open.
   on('classic.Stop', async ($, e, next) => {
+    stopHeard = true
     const r = await next(e)
     if (!stopHint || r.block || r.preventContinuation) return r
     const text = await safe(() => reminder($))
