@@ -1,0 +1,6 @@
+{
+  "name": "sidequests",
+  "description": "Side quests for Claude Code: park unrelated asks and notes while working, pick them up later",
+  "owner": { "name": "AlexCherrypi" },
+  "plugins": [{ "name": "sidequests", "source": "./" }]
+}
