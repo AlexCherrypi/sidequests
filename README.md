@@ -42,6 +42,20 @@ A short section in the system prompt tells Claude when to park something.
   Changes within `bundleSeconds` (30) go out as one. The session that made the change is not
   woken, nor one that is working (its reminder at the end covers it). That is what a
   device-wide session does that works through what other sessions park.
+- **A session nobody watches** – `claude --bg`, `claude -p`, the SDK
+  (`CLAUDE_CODE_SESSION_ATTENDED=0` or an `sdk-*` entry point) – is never woken, and its
+  reminder names only its own side quests and those it runs.
+
+### Under an organization's security default
+
+On Team and Enterprise plans Claude Code seats its built-in security default
+(`cc-plugin-sec-default@builtin`) outermost in the hook chain. It keeps classic hooks and the
+system prompt out of reach of the plugins a person installs: their `classic.Stop` and
+`prompt.compose` hooks are passed by. sidequests notices and takes another road – the
+reminder comes as a prompt of its own right after the turn, the briefing beside the first
+prompt of the session. An administrator who seats the plugin in the organization's tier
+(managed `enabledPlugins` plus `extraKnownMarketplaces`, or `prependPlugins`) gets the plain
+Stop hook back.
 
 ## /sidequests
 

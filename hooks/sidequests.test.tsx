@@ -9,13 +9,14 @@ const own = (session: string) => `${BASE}/session/${session}`
 
 type Q = Record<string, unknown> & { id: string; status: string; inputs: { text: string }[]; agentNotes: { text: string }[] }
 
-function world(on: On, opts: { lang?: string } = {}) {
+function world(on: On, opts: { lang?: string; env?: Record<string, string> } = {}) {
   const files = new Map<string, string>()
   const mtimes = new Map<string, number>()
   let stamp = 1
   const seen = {
     session: 'sess-1',
     prompts: [] as string[],
+    contexts: [] as (readonly string[] | undefined)[],
     toasts: [] as string[],
     told: [] as string[],
     get: (path: string) => JSON.parse(files.get(path) ?? 'null') as Q | null,
@@ -25,7 +26,7 @@ function world(on: On, opts: { lang?: string } = {}) {
       mtimes.set(path, stamp++)
     },
   }
-  mock.env(on, { HOME: '/home/u', LANG: opts.lang ?? 'en_US.UTF-8' })
+  mock.env(on, { HOME: '/home/u', LANG: opts.lang ?? 'en_US.UTF-8', ...opts.env })
   mock.store(on)
   const clock = mock.clock(on, { now: NOW })
   const missing = (path: string) => Object.assign(new Error(`ENOENT: ${path}`), { code: 'ENOENT' })
@@ -67,8 +68,10 @@ function world(on: On, opts: { lang?: string } = {}) {
   })
   on('prompt.submit', (_$, e) => {
     seen.prompts.push(e.text)
-    return { text: e.text }
+    seen.contexts.push(e.context)
+    return { text: e.text, ...(e.context ? { context: e.context } : {}) }
   })
+  on('prompt.compose', () => ({ sections: [] }) as never)
   on('turn.start', () => ({ turnId: 't1' }) as never)
   on('turn.complete', () => ({ text: '' }) as never)
   on('classic.Stop', () => ({}) as never) // no settings hook beneath
@@ -89,7 +92,7 @@ const typed = ($: Engine, text: string) => $.prompt.submit({ text, wait: false, 
 const call = async ($: Engine, tool: string, input: Record<string, unknown> = {}) =>
   String(((await $.tool.call({ tool: `mcp__sidequests__${tool}`, ...input } as never)) as { result?: unknown }).result ?? '')
 const stop = async ($: Engine) => ((await $.classic.Stop({ stop_hook_active: false } as never)) as { block?: string }).block
-const turnStart = ($: Engine) => $.turn.start({} as never)
+const turnStart = ($: Engine) => $.turn.start({ turnId: 't1' } as never)
 const turnEnd = ($: Engine) => $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' } as never)
 
 // A side quest as another session writes it.
@@ -267,6 +270,8 @@ describe('waking', () => {
     await turnStart($)
     seen.put(`${DEV}/D2.json`, quest('D2', 'sess-2'))
     await clock.advance(60_000)
+    // Its reminder at the end covers what came while it worked.
+    expect(await stop($)).toContain('D2 [open] Quest D2')
     await turnEnd($)
     await clock.advance(60_000)
     expect(seen.prompts).toEqual([])
@@ -332,5 +337,78 @@ describe('the pane', () => {
     const ui = await $.ui.mount(PANE as never)
     expect((await ui.find({ type: 'Text', text: /^Sidequests – / } as never))?.text).toBe('Sidequests – 1 offen · 0 laufend · 0 erledigt')
     await ui.unmount()
+  })
+})
+
+describe('where classic hooks and the system prompt are passed by (an organization\'s security default)', () => {
+  test('the reminder comes as a prompt after the turn, once', async ($, on) => {
+    const { seen, clock } = world(on)
+    await start($)
+    await turnStart($)
+    await call($, 'add', { title: 'Later' })
+    await turnEnd($)
+    await clock.advance(2_000)
+    expect(seen.prompts).toHaveLength(1)
+    expect(seen.prompts[0]).toMatch(/^\[sidequests\] You have finished your turn, and 1 side quest is still open:\n- S1 \[open\] Later/)
+    // That prompt's turn ends: nothing new, nothing more.
+    await turnStart($)
+    await turnEnd($)
+    await clock.advance(2_000)
+    expect(seen.prompts).toHaveLength(1)
+  })
+
+  test('not where classic.Stop came, nor after an interrupted turn', async ($, on) => {
+    const { seen, clock } = world(on)
+    await start($)
+    await turnStart($)
+    await call($, 'add', { title: 'Later' })
+    expect(await stop($)).toContain('S1 [open] Later')
+    await turnEnd($)
+    await clock.advance(2_000)
+    expect(seen.prompts).toEqual([])
+    await turnStart($)
+    await call($, 'add', { title: 'Second' })
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 't1', reason: 'aborted' } as never)
+    await clock.advance(2_000)
+    expect(seen.prompts).toEqual([])
+  })
+
+  test('the briefing comes beside the first prompt when no system prompt section was asked', async ($, on) => {
+    const { seen } = world(on)
+    await start($)
+    await typed($, 'first')
+    await typed($, 'second')
+    expect(seen.contexts[0]?.join('\n')).toMatch(/^\[sidequests\] Sidequests \(plugin\): park what has nothing to do/)
+    expect(seen.contexts[1]).toBeUndefined()
+  })
+
+  test('no briefing beside a prompt once the system prompt section was asked', async ($, on) => {
+    const { seen } = world(on)
+    await start($)
+    await $.prompt.compose({ sections: [] } as never)
+    await typed($, 'first')
+    expect(seen.contexts[0]).toBeUndefined()
+  })
+})
+
+describe('a session nobody watches (claude --bg, -p, the SDK)', () => {
+  test('is never woken and reminded only of its own side quests', async ($, on) => {
+    const { seen, clock } = world(on, { env: { CLAUDE_CODE_SESSION_ATTENDED: '0' } })
+    await start($)
+    seen.put(`${DEV}/D1.json`, quest('D1', 'sess-2'))
+    await clock.advance(60_000)
+    expect(seen.prompts).toEqual([])
+    expect(await stop($)).toBeUndefined()
+    await call($, 'add', { title: 'Own one' })
+    const text = await stop($)
+    expect(text).toContain('S1 [open] Own one')
+    expect(text).not.toContain('D1')
+    // One it runs counts as its own.
+    await call($, 'update', { id: 'D1', status: 'running' })
+    seen.put(`${DEV}/D2.json`, quest('D2', 'sess-2'))
+    await call($, 'add', { title: 'Another' })
+    const again = await stop($)
+    expect(again).toContain('D1 [running in this session]')
+    expect(again).not.toContain('D2')
   })
 })
